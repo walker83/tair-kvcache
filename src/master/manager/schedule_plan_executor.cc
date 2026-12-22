@@ -541,9 +541,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     if (backend->SupportsAdaptiveReclaim()) {
                         any_adaptive_backend = true;
                     }
-                    if (!backend->SupportsOrdinaryDelete(raw_uri) ||
-                        (task.replay_deleting &&
-                         (!backend->SupportsIdempotentDelete(raw_uri) || backend->GetType() != iter->second->type()))) {
+                    if (task.replay_deleting ? (!backend->SupportsIdempotentDelete(raw_uri) ||
+                                                backend->GetType() != iter->second->type())
+                                             : !backend->SupportsOrdinaryDelete(raw_uri)) {
                         unsupported_ordinary_delete = true;
                     }
                     parsed_reclaim_specs.emplace_back(std::move(raw_uri), std::move(parsed));
@@ -627,8 +627,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         if (is_reclaim_task && get_checked_backend(storage_unique_name) != backend) {
             size_t unsupported = 0;
             for (const auto &entry : entries) {
-                if (!backend->SupportsOrdinaryDelete(entry.raw_uri) ||
-                    (task.replay_deleting && !backend->SupportsIdempotentDelete(entry.raw_uri))) {
+                if (task.replay_deleting ? !backend->SupportsIdempotentDelete(entry.raw_uri)
+                                         : !backend->SupportsOrdinaryDelete(entry.raw_uri)) {
                     cad_candidates[entry.candidate_index].skip_physical = true;
                     ++unsupported;
                 }
@@ -651,7 +651,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()))) {
                 continue;
             }
-            if (!is_reclaim_task && !backend->SupportsOrdinaryDelete(entry.raw_uri)) {
+            if ((!is_reclaim_task || task.replay_deleting) && !backend->SupportsOrdinaryDelete(entry.raw_uri)) {
                 identified.push_back(storage_uris.size());
             }
             storage_uris.push_back(std::move(entry.uri));
@@ -1279,7 +1279,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             bool replay_deleting,
                                             bool authoritative_read,
                                             const FreeBusyTask *free_busy,
-                                            const DeleteReservation *reservation,
+                                            DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
                                             const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
     LocationDelAdmissionResult admission_result;
@@ -1536,6 +1536,19 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             if (actual.block_keys.empty()) {
                 return admission_result;
             }
+            // Filtering preserves CAS row order. Only confirmed replicas need
+            // capacity and retry memory during the reader grace period.
+            std::vector<const CacheLocation *> retained;
+            size_t row = 0;
+            for (size_t i = 0; i < actual.block_keys.size(); ++i) {
+                while (batch_cas_block_keys[row] != actual.block_keys[i]) {
+                    ++row;
+                }
+                for (const auto &id : actual.location_ids[i]) {
+                    retained.push_back(batch_snapshots[row]->at(id).get());
+                }
+            }
+            reservation->RetainReplayTargets(retained, instance_id.size());
         }
     }
     admission_result.indexer = std::move(indexer);

@@ -302,7 +302,7 @@ private:
                           bool replay_deleting = false,
                           bool authoritative_read = false,
                           const FreeBusyTask *free_busy = nullptr,
-                          const DeleteReservation *reservation = nullptr,
+                          DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,
                           const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
     void RunDeleteAdmission(const std::shared_ptr<PromiseCompletion> &completion,
