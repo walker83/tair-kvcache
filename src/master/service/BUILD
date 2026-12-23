@@ -38,6 +38,7 @@ cc_library(
     deps = [
         "//src/master/config:nacos_config",
         "//src/master/common",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/manager:cache_garbage_collector",
         "//src/master/metrics:metrics_reporter_factory",
         "//src/master/metrics:prometheus_exporter",

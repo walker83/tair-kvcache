@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,8 @@
 #include "src/master/config/instance_group_quota.h"
 
 namespace kv_cache_manager {
+
+class GroupCacheBudget;
 
 class InstanceGroup : public Jsonizable {
 public:
@@ -26,6 +29,8 @@ public:
     int64_t max_instance_count() const { return max_instance_count_; }
     const InstanceGroupQuota &quota() const { return quota_; }
     CacheConfigConstPtr cache_config() const { return cache_config_; }
+    const std::shared_ptr<GroupCacheBudget> &cache_budget() const { return cache_budget_; }
+    void set_cache_budget(const std::shared_ptr<GroupCacheBudget> &budget) { cache_budget_ = budget; }
     const std::string &user_data() const { return user_data_; }
     int64_t version() const { return version_; }
     // Setters
@@ -74,6 +79,8 @@ private:
     int64_t max_instance_count_;
     InstanceGroupQuota quota_;
     std::shared_ptr<CacheConfig> cache_config_;
+    // Runtime only. Shared by all local indexes, including those bound before a group update.
+    std::shared_ptr<GroupCacheBudget> cache_budget_;
     std::string user_data_;
     int64_t version_;
     bool adaptive_reclaim_enabled_{true};
