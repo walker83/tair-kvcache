@@ -92,6 +92,7 @@ def create_instance_group(args) -> InstanceGroup:
                                    event_report_storage_candidates=args.event_report_storage_candidates,
                                    revisit_interval_buckets=args.revisit_interval_buckets,
                                    adaptive_reclaim_enabled=getattr(args, "adaptive_reclaim_enabled", True),
+                                   gc_deleting_cleanup_enabled=getattr(args, "gc_deleting_cleanup_enabled", True),
                                    adaptive_reclaim_locations_scale=getattr(
                                        args, "adaptive_reclaim_locations_scale", 0.0),
                                    adaptive_reclaim_bytes_scale=getattr(

@@ -423,6 +423,7 @@ class InstanceGroup(JsonData):
                  adaptive_reclaim_locations_scale: float = 0.0,
                  adaptive_reclaim_bytes_scale: float = 0.0,
                  adaptive_reclaim_decay_factor: float = 0.0,
+                 gc_deleting_cleanup_enabled: bool = True,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -439,6 +440,7 @@ class InstanceGroup(JsonData):
         self._adaptive_reclaim_locations_scale = adaptive_reclaim_locations_scale
         self._adaptive_reclaim_bytes_scale = adaptive_reclaim_bytes_scale
         self._adaptive_reclaim_decay_factor = adaptive_reclaim_decay_factor
+        self._gc_deleting_cleanup_enabled = gc_deleting_cleanup_enabled
         self.check()
 
     def check(self):
@@ -452,6 +454,8 @@ class InstanceGroup(JsonData):
                 raise RuntimeError(f"extra_info must be valid JSON, got: '{self._extra_info}'") from exc
         if not isinstance(self._adaptive_reclaim_enabled, bool):
             raise RuntimeError("adaptive_reclaim_enabled must be a boolean")
+        if not isinstance(self._gc_deleting_cleanup_enabled, bool):
+            raise RuntimeError("gc_deleting_cleanup_enabled must be a boolean")
         import math
         for name in ("adaptive_reclaim_locations_scale", "adaptive_reclaim_bytes_scale"):
             value = getattr(self, "_" + name)
@@ -483,6 +487,7 @@ class InstanceGroup(JsonData):
             "revisit_interval_buckets": self._revisit_interval_buckets,
         }
         data["adaptive_reclaim_enabled"] = self._adaptive_reclaim_enabled
+        data["gc_deleting_cleanup_enabled"] = self._gc_deleting_cleanup_enabled
         if self._adaptive_reclaim_locations_scale > 0:
             data["adaptive_reclaim_locations_scale"] = float(self._adaptive_reclaim_locations_scale)
         if self._adaptive_reclaim_bytes_scale > 0:
@@ -519,7 +524,8 @@ class InstanceGroup(JsonData):
                    revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled", True),
                    float(json_data.get("adaptive_reclaim_locations_scale", 0.0)),
                    float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)),
-                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)))
+                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)),
+                   json_data.get("gc_deleting_cleanup_enabled", True))
 
 # create or update
 
@@ -705,6 +711,12 @@ def parse_instance_group_args(is_create: bool):
     )
 
     parser.add_argument(
+        "--gc_deleting_cleanup_enabled",
+        choices=["true", "false"],
+        default="true" if is_create else argparse.SUPPRESS,
+        help="Enable background GC of stale DELETING locations for this group (default: true)."
+    )
+    parser.add_argument(
         "--adaptive_reclaim_enabled",
         choices=["true", "false"],
         default="true" if is_create else argparse.SUPPRESS,
@@ -728,4 +740,6 @@ def parse_instance_group_args(is_create: bool):
     args = parser.parse_args()
     if hasattr(args, "adaptive_reclaim_enabled"):
         args.adaptive_reclaim_enabled = args.adaptive_reclaim_enabled == "true"
+    if hasattr(args, "gc_deleting_cleanup_enabled"):
+        args.gc_deleting_cleanup_enabled = args.gc_deleting_cleanup_enabled == "true"
     return args
