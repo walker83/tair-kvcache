@@ -11,8 +11,11 @@
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
 #include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/coordination_redis_backend.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
@@ -87,6 +90,17 @@ bool Server::Init(const ServerConfig &config) {
     }
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
+    if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
+        registry_manager_->HasRedisRegistry()) {
+        // Use the same local renewal margin as LeaderElector::CheckLeaseLocked.
+        const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
+        cache_manager_->EnableIdleInstanceReclaim([elector = leader_elector_, margin_us] {
+            return elector->IsLeader() && elector->GetRoleState() == RoleState::LEADER &&
+                   TimestampUtil::GetCurrentTimeUs() <= elector->GetLeaseExpirationTime() - margin_us;
+        });
+    } else if (dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
+        cache_manager_->EnableIdleInstanceReclaim();
+    }
     CacheReclaimerAsyncDeleteConfig async_delete_config;
     async_delete_config.inflight_delete_timeout_ms = config_.GetCacheReclaimerInflightDeleteTimeoutMs();
     async_delete_config.pending_location_limit_per_group_type =
@@ -204,6 +218,7 @@ bool Server::OnBecomeLeader() {
     cache_manager_->StartMigrationManager();
     // 副本复制通过 MigrationManager 提交，必须在它之后启动。
     cache_manager_->StartReplicationTrigger();
+    cache_manager_->StartIdleInstanceReclaim();
 
     // Starting workers can join previous threads, so keep it outside the
     // elector's fast transition callback. Admission opens only for this epoch.
@@ -212,6 +227,7 @@ bool Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
+            cache_manager_->AllowIdleInstanceReclaim();
             meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
                 kv_meta_impl_->EnableLeaderOnlyRequests(term);
@@ -238,6 +254,7 @@ void Server::OnNoLongerLeader() {
         optimizer_event_service_->DisableSubscriptions();
     }
     cache_manager_->RequestStopCacheGarbageCollector();
+    cache_manager_->RequestStopIdleInstanceReclaim();
     cache_manager_->PauseReclaimer();
 
     meta_impl_->DisableLeaderOnlyRequests();
@@ -253,6 +270,7 @@ void Server::OnNoLongerLeader() {
     cache_manager_->JoinCacheGarbageCollector();
     // 先停打标（不再产生新的复制提交），再停它依赖的 MigrationManager。
     cache_manager_->StopReplicationTrigger();
+    cache_manager_->JoinIdleInstanceReclaim();
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
     cache_manager_->StopMigrationManager();
@@ -513,14 +531,19 @@ bool Server::StartHttpServer() {
     auto listen = [io_thread_num](CoroHttpService &service, const char *role, int32_t port) {
         if (service.StartListening(port, io_thread_num)) {
             KVCM_LOG_INFO("%s HTTP server listening on port %d", role, port);
-        } else {
-            KVCM_LOG_ERROR("Failed to start %s HTTP server on port %d", role, port);
+            return true;
         }
+        KVCM_LOG_ERROR("Failed to start %s HTTP server on port %d", role, port);
+        return false;
     };
-    listen(*meta_http_service_, "Meta", http_port);
-    listen(*admin_http_service_, "Admin", admin_http_port);
-    if (config_.IsEnableDebugService()) {
-        listen(*debug_http_service_, "Debug", http_port + 3000);
+    if (!listen(*meta_http_service_, "Meta", http_port)) {
+        return false;
+    }
+    if (!listen(*admin_http_service_, "Admin", admin_http_port)) {
+        return false;
+    }
+    if (config_.IsEnableDebugService() && !listen(*debug_http_service_, "Debug", http_port + 3000)) {
+        return false;
     }
     return true;
 }
@@ -615,6 +638,7 @@ bool Server::CreateLeaderElector() {
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
+        cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
         if (kv_meta_impl_) {

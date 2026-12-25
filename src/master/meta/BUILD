@@ -116,6 +116,7 @@ cc_library(
         ":utils",
         "//src/master/common",
         "//src/master/common:env_util",
+        "//src/master/common:redis_client",
         "//src/master/common:standard_uri",
         "//src/master/common:timestamp_util",
         "//src/master/config",

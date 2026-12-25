@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ class GroupCacheBudget;
 
 class InstanceGroup : public Jsonizable {
 public:
+    static constexpr int64_t kDefaultEmptyInstanceIdleTimeoutSeconds = 0;
+
     ~InstanceGroup() override;
 
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
@@ -27,6 +30,10 @@ public:
     const std::vector<std::string> &storage_candidates() const { return storage_candidates_; }
     const std::string &global_quota_group_name() const { return global_quota_group_name_; }
     int64_t max_instance_count() const { return max_instance_count_; }
+    int64_t empty_instance_idle_timeout_seconds() const {
+        return empty_instance_idle_timeout_seconds_.value_or(kDefaultEmptyInstanceIdleTimeoutSeconds);
+    }
+    bool has_empty_instance_idle_timeout_seconds() const { return empty_instance_idle_timeout_seconds_.has_value(); }
     const InstanceGroupQuota &quota() const { return quota_; }
     CacheConfigConstPtr cache_config() const { return cache_config_; }
     const std::shared_ptr<GroupCacheBudget> &cache_budget() const { return cache_budget_; }
@@ -42,6 +49,7 @@ public:
         global_quota_group_name_ = global_quota_group_name;
     }
     void set_max_instance_count(int64_t max_instance_count) { max_instance_count_ = max_instance_count; }
+    void set_empty_instance_idle_timeout_seconds(int64_t seconds) { empty_instance_idle_timeout_seconds_ = seconds; }
     void set_quota(const InstanceGroupQuota &quota) { quota_ = quota; }
     void set_cache_config(const std::shared_ptr<CacheConfig> &cache_config) { cache_config_ = cache_config; }
     void set_user_data(const std::string &user_data) { user_data_ = user_data; }
@@ -77,6 +85,7 @@ private:
     std::vector<std::string> storage_candidates_;
     std::string global_quota_group_name_;
     int64_t max_instance_count_;
+    std::optional<int64_t> empty_instance_idle_timeout_seconds_;
     InstanceGroupQuota quota_;
     std::shared_ptr<CacheConfig> cache_config_;
     // Runtime only. Shared by all local indexes, including those bound before a group update.

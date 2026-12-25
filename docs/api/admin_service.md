@@ -124,6 +124,8 @@ curl -g -vvv -X POST http://localhost:6492/api/listStorage \
 
 `local` 和 `cached` 创建组时即占用[本地索引预算](../configuration.md#本地索引自动配置)，同组实例共享该额度。包括空组在内，所有组的固定和自动容量之和超过 Master 总预算时返回 `INVALID_ARGUMENT`。
 
+`instance_group.empty_instance_idle_timeout_seconds` is a non-negative `int64` in seconds. The default is `"0"`, which disables automatic reclamation for this group. Set a positive timeout to enable it. On update, omitting the field keeps the current value and sending `"0"` disables reclamation. [Deployment and Redis requirements](../design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)
+
 `reclaim_strategy.instance_reclaim_budget_policy` 可选 `GROUP_LRU`（默认，跨 Instance 按访问时间逐出）、`USAGE_PROPORTIONAL`（用量比例预算加跨轮轮转）和 `FIXED_PER_INSTANCE`（旧固定预算）。已有显式配置不会被新默认值覆盖。Group LRU 仅支持 `POLICY_LRU` 或 `POLICY_UNSPECIFIED`；升级、旧客户端零值和回滚约束见[配置指南](../configuration.md)。以下示例显式选择容量比例模式。
 
 ```bash
@@ -137,6 +139,7 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
         "storage_candidates": ["test_file_storage"],
         "global_quota_group_name": "default_quota",
         "max_instance_count": 100,
+        "empty_instance_idle_timeout_seconds": "0",
         "quota": {
             "capacity": 107374182400,
             "quota_config": [

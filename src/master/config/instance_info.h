@@ -158,6 +158,7 @@ public:
     const std::vector<LocationSpecGroup> &location_spec_groups() const { return location_spec_groups_; }
     int32_t default_query_type() const { return default_query_type_; }
     State state() const { return state_; }
+    const std::string &idle_removal_id() const { return idle_removal_id_; }
     const std::shared_ptr<MetaCacheBudget> &cache_budget() const { return cache_budget_; }
     bool has_index_binding() const { return cache_budget_ || nonlocal_index_bound_; }
     void set_cache_budget(std::shared_ptr<MetaCacheBudget> budget) {
@@ -182,6 +183,7 @@ public:
     }
     void set_default_query_type(int32_t default_query_type) { default_query_type_ = default_query_type; }
     void set_state(State state) { state_ = state; }
+    void set_idle_removal_id(const std::string &id) { idle_removal_id_ = id; }
     // Returns field names that differ from the given values.
     // Returns empty vector if all fields match.
     [[nodiscard]] std::vector<std::string> MismatchFields(int32_t block_size,
@@ -225,6 +227,7 @@ private:
     std::vector<LocationSpecGroup> location_spec_groups_;
     int32_t default_query_type_{0};
     State state_{State::kServing};
+    std::string idle_removal_id_;
     // Shared with a pending removal. Rebuilt from the group at recovery, never serialized.
     std::shared_ptr<MetaCacheBudget> cache_budget_;
     // A non-local index has no LRU budget but still blocks backend changes until released.

@@ -100,6 +100,18 @@ namespace kv_cache_manager {
         }                                                                                                              \
     } while (0)
 
+CacheManager::InstanceRemovalGuard::InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id)
+    : lifecycle_(lifecycle), instance_id_(instance_id) {
+    std::lock_guard lock(lifecycle_.instance_removal_mut_);
+    acquired_ = lifecycle_.removing_instance_ids_.insert(instance_id_).second;
+}
+CacheManager::InstanceRemovalGuard::~InstanceRemovalGuard() {
+    if (acquired_) {
+        std::lock_guard lock(lifecycle_.instance_removal_mut_);
+        lifecycle_.removing_instance_ids_.erase(instance_id_);
+    }
+}
+
 namespace {
 
 std::string_view GetBatchSpecUri(const CacheLocation *location,
@@ -325,32 +337,6 @@ FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
     }
     return confirmed;
 }
-
-class InstanceRemovalGuard {
-public:
-    InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id)
-        : lifecycle_(lifecycle), instance_id_(instance_id) {
-        std::lock_guard lock(lifecycle_.instance_removal_mut_);
-        acquired_ = lifecycle_.removing_instance_ids_.insert(instance_id_).second;
-    }
-
-    ~InstanceRemovalGuard() {
-        if (acquired_) {
-            std::lock_guard lock(lifecycle_.instance_removal_mut_);
-            lifecycle_.removing_instance_ids_.erase(instance_id_);
-        }
-    }
-
-    bool acquired() const { return acquired_; }
-
-    InstanceRemovalGuard(const InstanceRemovalGuard &) = delete;
-    InstanceRemovalGuard &operator=(const InstanceRemovalGuard &) = delete;
-
-private:
-    MetricsLifecycle &lifecycle_;
-    std::string instance_id_;
-    bool acquired_ = false;
-};
 
 template <typename T>
 bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
@@ -771,6 +757,7 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
           meta_indexer_manager_, write_location_manager_, registry_manager_, metrics_lifecycle_)) {}
 
 CacheManager::~CacheManager() {
+    JoinIdleInstanceReclaim();
     index_budget_monitor_.reset();
     if (schedule_plan_executor_) {
         schedule_plan_executor_->Deletes().SetPaused(true);
@@ -975,6 +962,10 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                QueryType default_query_type) {
     SPAN_TRACER(request_context);
     std::shared_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle_->mut_);
+    // Meta and Admin registration share this path. Check under the same lock as searcher creation.
+    if (!RecordIdleInstanceAccess(instance_id)) {
+        return {EC_INSTANCE_NOT_EXIST, {}};
+    }
     const auto &trace_id = request_context->trace_id();
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info) {
@@ -1033,7 +1024,11 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Retire already removed persistent metadata; retry only the registry tail.
     if (registry_manager_->IsInstanceRemovalRetired(instance_id)) {
-        return registry_manager_->CompleteRemoveInstance(instance_id);
+        const auto ec = registry_manager_->CompleteRemoveInstance(instance_id);
+        if (ec == EC_OK && idle_reclaim_supported_) {
+            idle_activities_.Erase(instance_id);
+        }
+        return ec;
     }
 
     // drain 活跃迁移 copy 后再 trim，避免 trim 与 backend copy 竞态。
@@ -1226,6 +1221,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     lifecycle_guard.lock();
     ec = registry_manager_->CompleteRemoveInstance(instance_id);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: complete registry removal");
+    if (idle_reclaim_supported_) {
+        idle_activities_.Erase(instance_id);
+    }
     PREFIX_LOG(INFO, "remove instance OK");
     return ec;
 }
@@ -5826,6 +5824,10 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
 
 ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id) {
     SPAN_TRACER(request_context);
+    if (idle_reclaim_supported_ &&
+        !RememberIdleInstance(registry_manager_->GetInstanceInfo(request_context, instance_id))) {
+        return EC_INSTANCE_NOT_EXIST;
+    }
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
@@ -6102,10 +6104,14 @@ ErrorCode CacheManager::DoRecoverOnce() {
     }
 
     for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
+        const char *next_action = idle_reclaim_supported_ && !pending->idle_removal_id().empty()
+                                      ? "idle instance reclaim will retry cleanup"
+                                      : "RemoveInstance must be retried to complete cleanup";
         KVCM_LOG_WARN("CacheManager recover deferred instance removal, instance_id[%s], instance_group[%s]; "
-                      "RemoveInstance must be retried to complete cleanup",
+                      "%s",
                       pending->instance_id().c_str(),
-                      pending->instance_group_name().c_str());
+                      pending->instance_group_name().c_str(),
+                      next_action);
     }
 
     // CacheManager recover is only complete when RegistryManager recover is also complete
@@ -6781,8 +6787,9 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
         }
     }
     const bool use_eagle_pop = instance_info->model_deployment().use_eagle_pop();
+    const bool cross_node_tp = query_type == QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP;
     if (query_type != QueryType::QT_PREFIX_MATCH && query_type != QueryType::QT_PREFIX_MATCH_WITH_MAMBA &&
-        query_type != QueryType::QT_PREFIX_MATCH_WITH_SWA) {
+        !cross_node_tp && query_type != QueryType::QT_PREFIX_MATCH_WITH_SWA) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN,
                                           EC_BADARGS,
                                           std::vector<HostCacheMatch>,
@@ -6828,7 +6835,8 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                               policy.get());
         break;
     }
-    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA: {
+    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA:
+    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP: {
         ec = meta_searcher->PrefixMatchWithMambaByHost(request_context,
                                                        block_cache_keys,
                                                        use_eagle_pop,
@@ -6838,7 +6846,8 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                                        &query_callbacks,
                                                        top_k_host_count,
                                                        backend_types,
-                                                       policy.get());
+                                                       policy.get(),
+                                                       cross_node_tp);
         break;
     }
     case QueryType::QT_PREFIX_MATCH_WITH_SWA: {
